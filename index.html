@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Real-time Intent Detection (Audio + Face Mesh + Avatar)</title>
+<style>
+  :root{
+    --bg:#f3f6fb; --card:#fff; --accent:#4f46e5;
+    --good:#10b981; --warn:#f59e0b; --bad:#ef4444;
+  }
+  body{font-family:Inter,Segoe UI,system-ui,Arial;margin:0;background:var(--bg);color:#111}
+  .wrap{max-width:1100px;margin:24px auto;padding:20px;}
+  .card{background:var(--card);border-radius:12px;padding:18px;box-shadow:0 8px 30px rgba(12,18,36,0.06)}
+  h1{text-align:center;margin:0 0 12px;color:var(--accent)}
+  .grid{display:grid;grid-template-columns:1fr 420px;gap:18px;align-items:start}
+  .video-panel{background:#000;border-radius:10px;position:relative;overflow:hidden;height:360px}
+  video, canvas{width:100%;height:100%;object-fit:cover;display:block}
+  .overlay-label{position:absolute;left:10px;top:10px;background:rgba(0,0,0,0.6);color:#fff;padding:6px 10px;border-radius:8px;font-size:13px;z-index:20}
+  .metrics{position:absolute;left:10px;bottom:10px;background:rgba(0,0,0,0.7);color:#fff;padding:10px;border-radius:8px;font-family:monospace;font-size:13px;z-index:20}
+  .controls{text-align:center;margin:14px 0}
+  button{background:linear-gradient(90deg,var(--accent),#7c3aed);color:#fff;border:0;padding:10px 16px;border-radius:10px;margin:6px;cursor:pointer;font-weight:600}
+  button:disabled{opacity:0.5;cursor:not-allowed}
+  .signals{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+  .sig{padding:10px 14px;border-radius:10px;border:1px solid #e6e9ef;background:#fff;min-width:150px;text-align:center;font-weight:700}
+  .sig.true{box-shadow:0 8px 30px rgba(16,185,129,0.08);border-color:rgba(16,185,129,0.2)}
+  .sig.false{opacity:0.65}
+  .logs{height:140px;overflow:auto;background:#0f1724;color:#9ee7b5;padding:10px;border-radius:8px;font-family:monospace}
+  .right-col{display:flex;flex-direction:column;gap:12px}
+  .avatar-card{display:flex;flex-direction:column;gap:10px;align-items:center;padding:12px}
+  .avatar-canvas{width:360px;height:360px;border-radius:10px;border:1px solid #e6e9ef;background:#fff}
+  .status-note{font-size:13px;color:#444;text-align:center}
+  small{color:#666}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Real-time User Intent Detection — Audio + FaceMesh + Avatar</h1>
+
+      <div class="grid">
+        <div>
+          <div class="video-panel">
+            <video id="inputVideo" autoplay playsinline muted></video>
+            <canvas id="overlayCanvas"></canvas>
+            <div class="overlay-label">Camera</div>
+            <div class="metrics" id="metricsBox">
+              <div>Face: <span id="faceDetected">NO</span></div>
+              <div>Lip dist: <span id="lipDistance">0.000</span></div>
+              <div>Lip move: <span id="lipMovement">0.000</span></div>
+              <div>Lips Open: <span id="lipsOpen">NO</span></div>
+              <div>Audio level: <span id="audioLevel">0.00</span></div>
+            </div>
+          </div>
+
+          <div class="controls">
+            <button id="startBtn">Start Detection</button>
+            <button id="stopBtn" disabled>Stop</button>
+            <button id="toggleAvatarBtn">Toggle Avatar Speaking</button>
+            <div style="margin-top:10px"><small>Open console (F12) if you hit issues. Use Chrome on localhost/HTTPS.</small></div>
+          </div>
+
+          <div class="card" style="margin-top:10px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+              <strong>Signals</strong>
+              <small id="note">Logic: audio + lips + pause</small>
+            </div>
+            <div class="signals">
+              <div id="doneBox" class="sig false">User_Done: <span id="doneStatus">FALSE</span></div>
+              <div id="speakBox" class="sig false">User_About_To_Speak: <span id="speakStatus">FALSE</span></div>
+              <div id="cutBox" class="sig false">User_Cutting_In: <span id="cutStatus">FALSE</span></div>
+            </div>
+
+            <div style="margin-top:12px">
+              <div><strong>Logs</strong></div>
+              <div class="logs" id="logContainer"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="right-col">
+          <div class="avatar-card card">
+            <canvas id="avatarCanvas" class="avatar-canvas" width="360" height="360"></canvas>
+            <div class="status-note">Avatar reacts to your speech: green=speaking, yellow=about-to-speak, red=done</div>
+            <div style="margin-top:6px">Avatar Speaking: <span id="avatarStatus">FALSE</span></div>
+          </div>
+
+          <div class="card">
+            <strong>Config</strong>
+            <div style="font-size:13px;margin-top:8px;">
+              <div>Audio RMS threshold (speech): <span id="cfgAudio"></span></div>
+              <div>Lip-open threshold: <span id="cfgLip"></span></div>
+              <div>Pause to mark DONE: <span id="cfgPause"></span> s</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+<script>
+(async ()=>{
+
+/* ---------------------------
+   CONFIG
+   --------------------------- */
+const CONFIG = {
+  AUDIO_RMS_THRESHOLD: 0.012,   // tuned for typical mics (increase if too sensitive)
+  LIP_OPEN_THRESHOLD: 0.018,    // normalized face coords
+  LIP_MOVEMENT_THRESHOLD: 0.004,
+  PAUSE_DONE: 5.0,
+  PAUSE_SHORT: 1.5,
+  LIP_ROLLING_FRAMES: 6,
+  AUDIO_ROLLING_FRAMES: 6
+};
+
+/* UI refs */
+const startBtn = document.getElementById('startBtn');
+const stopBtn  = document.getElementById('stopBtn');
+const toggleAvatarBtn = document.getElementById('toggleAvatarBtn');
+const avatarStatusEl = document.getElementById('avatarStatus');
+const logContainer = document.getElementById('logContainer');
+const inputVideo = document.getElementById('inputVideo');
+const overlayCanvas = document.getElementById('overlayCanvas');
+const overlayCtx = overlayCanvas.getContext('2d');
+const avatarCanvas = document.getElementById('avatarCanvas');
+const avatarCtx = avatarCanvas.getContext('2d');
+
+const faceDetectedEl = document.getElementById('faceDetected');
+const lipDistanceEl = document.getElementById('lipDistance');
+const lipMovementEl = document.getElementById('lipMovement');
+const lipsOpenEl = document.getElementById('lipsOpen');
+const audioLevelEl = document.getElementById('audioLevel');
+
+const doneBox = document.getElementById('doneBox');
+const speakBox = document.getElementById('speakBox');
+const cutBox = document.getElementById('cutBox');
+const doneStatus = document.getElementById('doneStatus');
+const speakStatus = document.getElementById('speakStatus');
+const cutStatus = document.getElementById('cutStatus');
+
+document.getElementById('cfgAudio').innerText = CONFIG.AUDIO_RMS_THRESHOLD.toFixed(3);
+document.getElementById('cfgLip').innerText = CONFIG.LIP_OPEN_THRESHOLD.toFixed(3);
+document.getElementById('cfgPause').innerText = CONFIG.PAUSE_DONE;
+
+/* ---------------------------
+   STATE
+   --------------------------- */
+let faceMesh = null;
+let camera = null;
+let mediaStream = null;
+let audioContext = null;
+let analyser = null;
+let isRunning = false;
+
+let lipDistances = [];
+let audioLevels = [];
+
+let currentLipDistance = 0;
+let lipMovementValue = 0;
+let lipsAreOpen = false;
+let lipsAreMoving = false;
+let faceDetected = false;
+
+let isSpeakingAudio = false;
+let lastSpeechTime = 0;     // timestamp in seconds of last time audio detected
+let silenceStart = 0;      // when silence began
+let User_Done = false;
+let User_About_To_Speak = false;
+let User_Cutting_In = false;
+
+let avatarSpeaking = false;
+
+/* helper logging */
+function addLog(msg, type='info'){
+  const div = document.createElement('div');
+  const t = new Date().toLocaleTimeString();
+  div.textContent = `[${t}] ${msg}`;
+  if(type==='error') div.style.color = '#ff6b6b';
+  logContainer.prepend(div);
+  if(logContainer.children.length>200) logContainer.removeChild(logContainer.lastChild);
+}
+
+/* ---------------------------
+   FACE MESH setup
+   --------------------------- */
+function initFaceMesh(){
+  faceMesh = new FaceMesh({
+    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
+  });
+  faceMesh.setOptions({
+    maxNumFaces: 1,
+    refineLandmarks: true,
+    minDetectionConfidence: 0.5,
+    minTrackingConfidence: 0.5
+  });
+  faceMesh.onResults(onFaceResults);
+}
+
+/* face mesh results handler */
+function onFaceResults(results){
+  // sync canvas size to video
+  overlayCanvas.width = inputVideo.videoWidth || 640;
+  overlayCanvas.height = inputVideo.videoHeight || 480;
+  overlayCtx.save();
+  overlayCtx.clearRect(0,0,overlayCanvas.width,overlayCanvas.height);
+  if(results.image){
+    overlayCtx.drawImage(results.image, 0, 0, overlayCanvas.width, overlayCanvas.height);
+  }
+
+  if(results.multiFaceLandmarks && results.multiFaceLandmarks.length>0){
+    faceDetected = true;
+    faceDetectedEl.textContent = 'YES';
+    // use average of multiple indices to get stable lip center
+    const lm = results.multiFaceLandmarks[0];
+    const upperIdx = [13,312,317,82,81];
+    const lowerIdx = [14,87,178,88,95];
+
+    function avgPoint(indices){
+      let sx=0, sy=0;
+      for(const i of indices){
+        sx += lm[i].x;
+        sy += lm[i].y;
+      }
+      return {x: sx/indices.length, y: sy/indices.length};
+    }
+    const up = avgPoint(upperIdx);
+    const lo = avgPoint(lowerIdx);
+
+    // visualize
+    overlayCtx.fillStyle = '#ff4d4d';
+    overlayCtx.beginPath();
+    overlayCtx.arc(up.x*overlayCanvas.width, up.y*overlayCanvas.height, 6, 0, Math.PI*2);
+    overlayCtx.fill();
+    overlayCtx.beginPath();
+    overlayCtx.arc(lo.x*overlayCanvas.width, lo.y*overlayCanvas.height, 6, 0, Math.PI*2);
+    overlayCtx.fill();
+
+    overlayCtx.strokeStyle = '#00ff99';
+    overlayCtx.lineWidth = 2;
+    overlayCtx.beginPath();
+    overlayCtx.moveTo(up.x*overlayCanvas.width, up.y*overlayCanvas.height);
+    overlayCtx.lineTo(lo.x*overlayCanvas.width, lo.y*overlayCanvas.height);
+    overlayCtx.stroke();
+
+    // lip distance (normalized)
+    currentLipDistance = Math.abs(lo.y - up.y);
+
+    // rolling average of lip distances for smoothing
+    lipDistances.push(currentLipDistance);
+    if(lipDistances.length > CONFIG.LIP_ROLLING_FRAMES) lipDistances.shift();
+    const avgLip = lipDistances.reduce((a,b)=>a+b,0)/lipDistances.length;
+
+    lipMovementValue = Math.abs(currentLipDistance - avgLip);
+    lipsAreMoving = lipMovementValue > CONFIG.LIP_MOVEMENT_THRESHOLD;
+    lipsAreOpen   = currentLipDistance > CONFIG.LIP_OPEN_THRESHOLD;
+
+    lipDistanceEl.textContent = currentLipDistance.toFixed(4);
+    lipMovementEl.textContent = lipMovementValue.toFixed(4);
+    lipsOpenEl.textContent = lipsAreOpen ? 'YES' : 'NO';
+    lipsOpenEl.className = lipsAreOpen ? 'metric-good' : 'metric-bad';
+
+  } else {
+    faceDetected = false;
+    faceDetectedEl.textContent = 'NO';
+    lipsOpenEl.textContent = 'NO';
+    lipsOpenEl.className = 'metric-bad';
+  }
+
+  drawSignalsOverlay(); // text overlay for flags
+  overlayCtx.restore();
+}
+
+/* ---------------------------
+   Audio VAD setup
+   --------------------------- */
+async function initAudio(){
+  try{
+    mediaStream = await navigator.mediaDevices.getUserMedia({audio:true, video:true});
+  }catch(err){
+    addLog('getUserMedia rejected: ' + err.message, 'error');
+    throw err;
+  }
+
+  // attach video stream
+  inputVideo.srcObject = mediaStream;
+
+  // audio context and analyser
+  audioContext = new (window.AudioContext || window.webkitAudioContext)();
+  const src = audioContext.createMediaStreamSource(mediaStream);
+  analyser = audioContext.createAnalyser();
+  analyser.fftSize = 2048;
+  src.connect(analyser);
+}
+
+/* compute RMS (smoothed) from time-domain data */
+function analyzeAudioFrame(){
+  if(!analyser) return;
+  const buffer = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(buffer);
+  // RMS
+  let sum=0;
+  for(let i=0;i<buffer.length;i++){ sum += buffer[i]*buffer[i]; }
+  const rms = Math.sqrt(sum / buffer.length);
+
+  // rolling
+  audioLevels.push(rms);
+  if(audioLevels.length > CONFIG.AUDIO_ROLLING_FRAMES) audioLevels.shift();
+  const avg = audioLevels.reduce((a,b)=>a+b,0)/audioLevels.length;
+
+  audioLevelEl.textContent = avg.toFixed(4);
+
+  const prevSpeaking = isSpeakingAudio;
+  isSpeakingAudio = avg > CONFIG.AUDIO_RMS_THRESHOLD;
+
+  const now = performance.now()/1000;
+  if(isSpeakingAudio){
+    lastSpeechTime = now;
+    silenceStart = 0;
+    // if avatar is speaking right now, this may be a cut-in
+    User_Cutting_In = !!avatarSpeaking;
+  } else {
+    if(prevSpeaking && !isSpeakingAudio){
+      // just went silent
+      silenceStart = now;
+    }
+    if(silenceStart){
+      const pauseDur = now - silenceStart;
+      // keep User_About_To_Speak based on short pauses + lips activity later in checkSignals
+      // set User_Done if long enough and no lips moving
+      if(pauseDur >= CONFIG.PAUSE_DONE){
+        // We'll set User_Done in checkSignals after considering lips
+      }
+    }
+    // no audio -> don't claim cutting in
+    if(!isSpeakingAudio) User_Cutting_In = false;
+  }
+}
+
+/* ---------------------------
+   Signal decision (fusion)
+   --------------------------- */
+function checkSignals(){
+  const now = performance.now()/1000;
+  const pauseDuration = silenceStart ? (now - silenceStart) : 0;
+
+  // User_Done => long silence + no lips moving + not speaking audio + face was detected earlier
+  const done = (pauseDuration >= CONFIG.PAUSE_DONE) && (!isSpeakingAudio) && (!lipsAreMoving) && faceDetected;
+  // About to speak => short pause OR lips moving OR audio active
+  const about = (pauseDuration > 0 && pauseDuration < CONFIG.PAUSE_SHORT && faceDetected) || lipsAreMoving || isSpeakingAudio;
+  // Cutting in => avatarSpeaking && (audio active OR lips moving)
+  const cut = avatarSpeaking && (isSpeakingAudio || lipsAreMoving);
+
+  User_Done = done;
+  User_About_To_Speak = about && !done; // prioritize done
+  User_Cutting_In = cut;
+
+  // Update UI boxes
+  doneStatus.textContent = User_Done ? 'TRUE' : 'FALSE';
+  speakStatus.textContent = User_About_To_Speak ? 'TRUE' : 'FALSE';
+  cutStatus.textContent = User_Cutting_In ? 'TRUE' : 'FALSE';
+
+  doneBox.className = 'sig ' + (User_Done ? 'true' : 'false');
+  speakBox.className = 'sig ' + (User_About_To_Speak ? 'true' : 'false');
+  cutBox.className = 'sig ' + (User_Cutting_In ? 'true' : 'false');
+
+  // Update avatar reaction
+  updateAvatar(User_Done, User_About_To_Speak, User_Cutting_In, isSpeakingAudio);
+}
+
+/* ---------------------------
+   Overlay text (canvas)
+   --------------------------- */
+function drawSignalsOverlay(){
+  const lines = [
+    `User_Done: ${User_Done ? 'TRUE' : 'FALSE'}`,
+    `User_About_To_Speak: ${User_About_To_Speak ? 'TRUE' : 'FALSE'}`,
+    `User_Cutting_In: ${User_Cutting_In ? 'TRUE' : 'FALSE'}`
+  ];
+  overlayCtx.save();
+  overlayCtx.font = '18px Arial';
+  overlayCtx.fillStyle = 'rgba(0,0,0,0.6)';
+  overlayCtx.fillRect(8,8,260, (lines.length*24)+12);
+  overlayCtx.fillStyle = '#fff';
+  for(let i=0;i<lines.length;i++){
+    overlayCtx.fillText(lines[i], 16, 32 + i*24);
+  }
+  overlayCtx.restore();
+}
+
+/* ---------------------------
+   Avatar drawing & reaction
+   --------------------------- */
+function drawAvatarBase(){
+  const w = avatarCanvas.width, h = avatarCanvas.height;
+  avatarCtx.clearRect(0,0,w,h);
+
+  // face circle
+  avatarCtx.fillStyle = '#ffdcb2';
+  avatarCtx.beginPath();
+  avatarCtx.arc(w/2, h/2 - 20, 110, 0, Math.PI*2);
+  avatarCtx.fill();
+
+  // eyes
+  avatarCtx.fillStyle = '#111';
+  avatarCtx.beginPath(); avatarCtx.arc(w/2 - 40, h/2 - 40, 10,0,Math.PI*2); avatarCtx.fill();
+  avatarCtx.beginPath(); avatarCtx.arc(w/2 + 40, h/2 - 40, 10,0,Math.PI*2); avatarCtx.fill();
+}
+
+/* mouth states: neutral / smile / open (for speaking) */
+let avatarMouthState = 'neutral'; // 'open', 'smile', 'neutral'
+function drawAvatarMouth(state){
+  const w = avatarCanvas.width, h = avatarCanvas.height;
+  avatarCtx.strokeStyle = '#111';
+  avatarCtx.lineWidth = 4;
+  avatarCtx.beginPath();
+  if(state === 'open'){
+    avatarCtx.fillStyle = '#672b2b';
+    avatarCtx.ellipse(w/2, h/2 + 40, 42, 28, 0, 0, Math.PI*2);
+    avatarCtx.fill();
+    // inner tongue
+    avatarCtx.fillStyle = '#ff8a80';
+    avatarCtx.beginPath();
+    avatarCtx.ellipse(w/2, h/2 + 44, 24, 12, 0, 0, Math.PI*2);
+    avatarCtx.fill();
+  } else if(state === 'smile'){
+    avatarCtx.beginPath();
+    avatarCtx.arc(w/2, h/2 + 40, 30, 0, Math.PI);
+    avatarCtx.stroke();
+  } else {
+    avatarCtx.beginPath();
+    avatarCtx.moveTo(w/2 - 30, h/2 + 40);
+    avatarCtx.lineTo(w/2 + 30, h/2 + 40);
+    avatarCtx.stroke();
+  }
+}
+
+function updateAvatar(done, about, cut, speakingAudio){
+  // choose color glow & mouth state
+  let glowColor = null;
+  if(speakingAudio){
+    avatarMouthState = 'open';
+    glowColor = 'rgba(16,185,129,0.20)'; // green
+  } else if(cut){
+    avatarMouthState = 'open';
+    glowColor = 'rgba(153,102,255,0.18)'; // purple for cut
+  } else if(about){
+    avatarMouthState = 'open';
+    glowColor = 'rgba(245,158,11,0.14)'; // yellow
+  } else if(done){
+    avatarMouthState = 'smile';
+    glowColor = 'rgba(239,68,68,0.10)'; // red-ish
+  } else {
+    avatarMouthState = 'neutral';
+    glowColor = null;
+  }
+
+  // draw avatar
+  // background glow
+  avatarCtx.clearRect(0,0,avatarCanvas.width, avatarCanvas.height);
+  if(glowColor){
+    avatarCtx.fillStyle = glowColor;
+    avatarCtx.fillRect(0,0,avatarCanvas.width, avatarCanvas.height);
+  }
+  drawAvatarBase();
+  drawAvatarMouth(avatarMouthState);
+}
+
+/* ---------------------------
+   Camera via MediaPipe Camera util
+   --------------------------- */
+function initCamera(){
+  camera = new Camera(inputVideo, {
+    onFrame: async () => {
+      if(faceMesh && isRunning) await faceMesh.send({image: inputVideo});
+    },
+    width: 640,
+    height: 480
+  });
+}
+
+/* ---------------------------
+   Main loop & control
+   --------------------------- */
+function startAll(){
+  if(isRunning) return;
+  isRunning = true;
+  startBtn.disabled = true;
+  stopBtn.disabled = false;
+  addLog('Starting detection...');
+
+  initFaceMesh();
+
+  initAudio().then(()=>{
+    // start camera
+    initCamera();
+    camera.start();
+    // start periodic audio & signal checks
+    audioLoop();
+    signalLoop();
+    addLog('Audio and face mesh running. Speak naturally.');
+  }).catch((err)=>{
+    addLog('Startup failed: ' + err.message, 'error');
+    isRunning = false;
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+  });
+}
+
+function stopAll(){
+  if(!isRunning) return;
+  isRunning = false;
+  startBtn.disabled = false;
+  stopBtn.disabled = true;
+  addLog('Stopping detection...');
+  try{ if(camera) camera.stop(); }catch(e){}
+  try{ if(audioContext) audioContext.close(); }catch(e){}
+  // clear states
+  lipDistances = [];
+  audioLevels = [];
+  User_Done = User_About_To_Speak = User_Cutting_In = false;
+  updateAvatar(false,false,false,false);
+  addLog('Stopped.');
+}
+
+/* audio / signal loops */
+let audioLoopId = null;
+function audioLoop(){
+  // runs approx 24-60 Hz via rAF
+  function step(){
+    if(!isRunning) return;
+    analyzeAudioFrame();
+    audioLoopId = requestAnimationFrame(step);
+  }
+  step();
+}
+
+let signalIntervalId = null;
+function signalLoop(){
+  // check signals at ~20Hz
+  signalIntervalId = setInterval(()=>{
+    checkSignals();
+  }, 50);
+}
+
+/* toggle avatar speaking (simulate) */
+toggleAvatarBtn.addEventListener('click', ()=>{
+  avatarSpeaking = !avatarSpeaking;
+  avatarStatusEl.textContent = avatarSpeaking ? 'TRUE' : 'FALSE';
+  addLog('Avatar speaking toggled: ' + avatarSpeaking);
+});
+
+/* buttons */
+startBtn.addEventListener('click', startAll);
+stopBtn.addEventListener('click', stopAll);
+
+/* init avatar visual once */
+updateAvatar(false,false,false,false);
+
+/* ensure proper cleanup on page unload */
+window.addEventListener('beforeunload', ()=>{
+  try{ stopAll(); }catch(e){}
+});
+
+})(); // IIFE
+</script>
+</body>
+</html>
